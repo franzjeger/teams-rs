@@ -208,10 +208,10 @@ fn build_chromium_args(cfg: &Config, profile_dir: &Path) -> Vec<String> {
     }
     if cfg.pipewire {
         features.push("WebRTCPipeWireCapturer");
-        // Chromium's PipeWire camera feature literally includes the leading 'k' prefix.
-        // Required so Chrome routes through PipeWire (e.g. aurora-camera-denoise ANE/AVE
-        // temporal & low-light denoising on Apple Silicon) instead of raw V4L2 /dev/video0.
-        features.push("kWebRtcPipeWireCamera");
+        // Route camera capture through PipeWire (org.freedesktop.portal.Camera) instead of raw
+        // V4L2 so PipeWire camera filters (e.g. libcamera / Apple Silicon aurora-camera-denoise
+        // ANE+AVE denoising & Center Stage framing) are used automatically.
+        features.push("WebRtcPipeWireCamera");
     }
     if !features.is_empty() {
         args.push(format!("--enable-features={}", features.join(",")));
@@ -379,7 +379,7 @@ mod tests {
         assert!(args.iter().any(|a| a == "--class=teams-rs"));
         assert!(
             args.iter()
-                .any(|a| a.starts_with("--enable-features=") && a.contains("kWebRtcPipeWireCamera"))
+                .any(|a| a.starts_with("--enable-features=") && a.contains("WebRtcPipeWireCamera"))
         );
     }
 }
