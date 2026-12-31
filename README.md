@@ -5,7 +5,7 @@ A modern, zero-Electron, pure-Rust Linux desktop host for **Microsoft Teams 2.x*
 Instead of bundling a 250 MB copy of Electron + Node.js that inevitably falls behind Microsoft's browser version checks, `teams-rs` pairs an **isolated system Chromium/Chrome instance** (updated automatically by your package manager or Flatpak) with a **tiny, pure-Rust host daemon** speaking directly to:
 
 - **Chrome DevTools Protocol (CDP)** over a private, user-only ephemeral `DevToolsActivePort` (zero Node.js, zero MV3 extension hacks, works identically with native `chromium` / `google-chrome` / `microsoft-edge` / `brave` and Flatpak `com.google.Chrome` / `org.chromium.Chromium`).
-- **Native Wayland + PipeWire + WebAuthn/Passkeys** (full hardware decode, screen sharing via `WebRTCPipeWireCapturer`, Touch ID / FIDO2 passkeys).
+- **Native Wayland + PipeWire Camera & Screen Sharing + WebAuthn/Passkeys** (full hardware decode, screen sharing via `WebRTCPipeWireCapturer`, PipeWire camera pipeline via `kWebRtcPipeWireCamera` so filters like Apple Silicon `aurora-camera-denoise` ANE/AVE denoising work instead of raw V4L2, plus Touch ID / FIDO2 passkeys).
 - **D-Bus `org.kde.StatusNotifierItem`** dynamic system tray icon with unread badge and live meeting/mute indicator (works on KDE Plasma, GNOME AppIndicator, Waybar, Sway, Hyprland — zero GTK/C dependencies).
 - **`org.freedesktop.portal.Inhibit`** to automatically prevent screen sleep/idle during active meetings (and release cleanly on hangup/exit).
 - **`org.freedesktop.portal.GlobalShortcuts`** for native Wayland global mute (`Ctrl+Shift+M`) and camera toggle (`Ctrl+Shift+O`).
