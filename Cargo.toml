@@ -1,0 +1,30 @@
+[package]
+name = "teams-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Modern pure-Rust Linux host for Microsoft Teams (teams.cloud.microsoft) using system Chromium/Chrome via CDP, Wayland, PipeWire, and XDG Portals"
+license = "MIT"
+repository = "https://github.com/franzjeger/teams-rs"
+keywords = ["teams", "linux", "wayland", "dbus", "cdp"]
+categories = ["network-programming", "os::linux-apis"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6.0"
+futures-util = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "0.26"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5.5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
