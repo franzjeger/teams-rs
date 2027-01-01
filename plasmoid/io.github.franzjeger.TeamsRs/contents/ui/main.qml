@@ -49,10 +49,24 @@ PlasmoidItem {
     toolTipMainText: "Microsoft Teams"
     toolTipSubText: statusHeadline
 
+    function unwrapString(v) {
+        let cur = v;
+        for (let depth = 0; depth < 4 && cur !== null && typeof cur === "object" && !Array.isArray(cur); depth++) {
+            if (cur.value !== undefined) {
+                cur = cur.value;
+            } else if (Array.isArray(cur.values) && cur.values.length > 0) {
+                cur = cur.values[0];
+            } else {
+                break;
+            }
+        }
+        return typeof cur === "string" ? cur : "";
+    }
+
     function applySnapshot(text) {
         let data;
         try {
-            data = JSON.parse(text || "{}");
+            data = JSON.parse(unwrapString(text) || "{}");
         } catch (_) {
             return;
         }
@@ -77,7 +91,7 @@ PlasmoidItem {
             arguments: []
         }, reply => {
             running = true;
-            applySnapshot(reply.value);
+            applySnapshot(reply);
         }, error => {
             lastError = error.error ? error.error.message : "";
         });
@@ -92,8 +106,9 @@ PlasmoidItem {
             member: member,
             arguments: args || []
         }, reply => {
-            if (typeof reply.value === "string" && reply.value.startsWith("{")) {
-                applySnapshot(reply.value);
+            const text = root.unwrapString(reply);
+            if (text.startsWith("{")) {
+                applySnapshot(text);
             }
         }, error => {
             lastError = error.error ? error.error.message : "Action failed";
