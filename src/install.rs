@@ -47,6 +47,15 @@ fn desktop_entry_path() -> PathBuf {
     data_dir().join("applications").join("teams-rs.desktop")
 }
 
+/// Chromium `--app=https://teams.cloud.microsoft` sets its Wayland `xdg_toplevel.app_id`
+/// to `chrome-teams.cloud.microsoft__-Default`. KWin 6 Wayland resolves window & taskbar
+/// icons strictly by `<app_id>.desktop` filename rather than `StartupWMClass`.
+fn wayland_app_id_desktop_path() -> PathBuf {
+    data_dir()
+        .join("applications")
+        .join("chrome-teams.cloud.microsoft__-Default.desktop")
+}
+
 fn icon_svg_path() -> PathBuf {
     data_dir()
         .join("icons")
@@ -144,12 +153,28 @@ pub fn install_desktop_integration() -> Result<InstalledPaths, InstallError> {
          WantedBy=graphical-session.target\n"
     );
 
+    let wayland_alias = format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=Microsoft Teams\n\
+         GenericName=Team Collaboration\n\
+         Comment=Modern Rust host for Microsoft Teams (teams.cloud.microsoft)\n\
+         Exec={exe_str} %u\n\
+         Icon=teams-rs\n\
+         Terminal=false\n\
+         NoDisplay=true\n\
+         Categories=Network;InstantMessaging;VideoConference;\n\
+         StartupWMClass=chrome-teams.cloud.microsoft__-Default\n"
+    );
+
     let desktop_entry = desktop_entry_path();
+    let wayland_alias_path = wayland_app_id_desktop_path();
     let icon_dest = icon_svg_path();
     let systemd_unit = systemd_unit_path();
     let plasmoid_dir = plasmoid_dir_path();
 
     write_file_creating_parents(&desktop_entry, &desktop)?;
+    write_file_creating_parents(&wayland_alias_path, &wayland_alias)?;
     write_file_creating_parents(&icon_dest, ICON_SVG)?;
     let png_icons_generated = render_raster_icons(&icon_dest);
 
@@ -244,7 +269,12 @@ fn refresh_caches(desktop_entry: &Path) {
 }
 
 pub fn uninstall_desktop_integration() {
-    for path in [desktop_entry_path(), icon_svg_path(), systemd_unit_path()] {
+    for path in [
+        desktop_entry_path(),
+        wayland_app_id_desktop_path(),
+        icon_svg_path(),
+        systemd_unit_path(),
+    ] {
         if path.exists() {
             let _ = std::fs::remove_file(&path);
         }

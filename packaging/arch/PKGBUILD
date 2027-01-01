@@ -78,4 +78,17 @@ Exec=/usr/bin/teams-rs toggle-mute
 Name=Toggle Camera
 Exec=/usr/bin/teams-rs toggle-camera
 EOF
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/chrome-teams.cloud.microsoft__-Default.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Microsoft Teams
+GenericName=Team Collaboration
+Comment=Modern Rust host for Microsoft Teams (teams.cloud.microsoft)
+Exec=/usr/bin/teams-rs %u
+Icon=teams-rs
+Terminal=false
+NoDisplay=true
+Categories=Network;InstantMessaging;VideoConference;
+StartupWMClass=chrome-teams.cloud.microsoft__-Default
+EOF
 }
