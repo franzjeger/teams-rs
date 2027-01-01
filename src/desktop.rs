@@ -1,19 +1,25 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use futures_util::StreamExt;
+use serde::Serialize;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 use zbus::object_server::SignalEmitter;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
+use crate::camera::{self, CameraStatus};
 use crate::cdp::{TeamsCommand, TeamsEvent, TeamsState};
 use crate::config::{Config, DEFAULT_PROFILE};
 
 const SNI_PATH: &str = "/StatusNotifierItem";
 const MENU_PATH: &str = "/MenuBar";
+pub const DBUS_BUS_NAME: &str = "io.github.franzjeger.TeamsRs";
+pub const DBUS_OBJECT_PATH: &str = "/io/github/franzjeger/TeamsRs";
+pub const PLASMOID_ID: &str = "io.github.franzjeger.TeamsRs";
 
 const MENU_ID_ROOT: i32 = 0;
 const MENU_ID_SHOW_HIDE: i32 = 1;
@@ -27,6 +33,141 @@ const MENU_ID_RELOAD: i32 = 8;
 const MENU_ID_QUIT: i32 = 9;
 
 type DbusMenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+
+#[derive(Debug, Clone, Serialize)]
+struct AppletSnapshot {
+    profile: String,
+    connected: bool,
+    unread_count: u32,
+    in_meeting: bool,
+    muted: bool,
+    minimized: bool,
+    attached_pages: usize,
+    camera_available: bool,
+    camera_framing_supported: bool,
+    camera_framing: bool,
+    camera_background: String,
+}
+
+impl AppletSnapshot {
+    fn build(profile: &str, st: &TeamsState, cam: &CameraStatus) -> Self {
+        Self {
+            profile: profile.to_owned(),
+            connected: st.connected,
+            unread_count: st.unread_count,
+            in_meeting: st.in_meeting,
+            muted: st.muted,
+            minimized: st.minimized,
+            attached_pages: st.attached_pages,
+            camera_available: cam.available,
+            camera_framing_supported: cam.framing_supported,
+            camera_framing: cam.framing,
+            camera_background: cam.background.clone(),
+        }
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned())
+    }
+}
+
+struct TeamsDbusService {
+    profile: String,
+    state: Arc<RwLock<TeamsState>>,
+    cam_state: Arc<RwLock<CameraStatus>>,
+    cmd_tx: mpsc::Sender<TeamsCommand>,
+    quit_tx: mpsc::Sender<()>,
+}
+
+impl TeamsDbusService {
+    async fn snapshot_json(&self) -> String {
+        let st = self.state.read().await.clone();
+        let cam = self.cam_state.read().await.clone();
+        AppletSnapshot::build(&self.profile, &st, &cam).to_json()
+    }
+}
+
+#[interface(name = "io.github.franzjeger.TeamsRs")]
+impl TeamsDbusService {
+    async fn get_state(&self) -> String {
+        let fresh_cam = camera::query_status();
+        {
+            let mut c = self.cam_state.write().await;
+            *c = fresh_cam;
+        }
+        self.snapshot_json().await
+    }
+
+    async fn raise(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::BringToFront).await;
+    }
+
+    async fn hide(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::Hide).await;
+    }
+
+    async fn toggle_visibility(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::ToggleVisibility).await;
+    }
+
+    async fn toggle_mute(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::ToggleMute).await;
+    }
+
+    async fn toggle_camera(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::ToggleCamera).await;
+    }
+
+    async fn leave_call(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::LeaveCall).await;
+    }
+
+    async fn reload(&self) {
+        let _ = self.cmd_tx.send(TeamsCommand::Reload).await;
+    }
+
+    async fn quit(&self) {
+        let _ = self.quit_tx.send(()).await;
+    }
+
+    async fn set_camera_framing(
+        &self,
+        enabled: bool,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> String {
+        let arg = if enabled { "framing=on" } else { "framing=off" };
+        if let Ok(raw) = camera::run_ctl(arg) {
+            let parsed = camera::parse_ctl_status(&raw);
+            let mut c = self.cam_state.write().await;
+            *c = parsed;
+        }
+        let json = self.snapshot_json().await;
+        let _ = Self::state_changed(&emitter, &json).await;
+        json
+    }
+
+    async fn set_camera_background(
+        &self,
+        mode: String,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> String {
+        let arg = match mode.as_str() {
+            "blur" => "background=blur",
+            _ => "background=off",
+        };
+        if let Ok(raw) = camera::run_ctl(arg) {
+            let parsed = camera::parse_ctl_status(&raw);
+            let mut c = self.cam_state.write().await;
+            *c = parsed;
+        }
+        let json = self.snapshot_json().await;
+        let _ = Self::state_changed(&emitter, &json).await;
+        json
+    }
+
+    #[zbus(signal)]
+    async fn state_changed(emitter: &SignalEmitter<'_>, state_json: &str) -> zbus::Result<()>;
+}
 
 #[derive(Clone)]
 struct TrayItem {
@@ -372,7 +513,6 @@ fn format_tooltip_subtitle(st: &TeamsState) -> String {
     "Click to toggle window · Middle-click to mute".to_owned()
 }
 
-// Crisp 3x5 bitmap glyphs for unread counts 1..=9 and '+' (for >9).
 fn glyph_3x5(ch: char) -> [u8; 5] {
     match ch {
         '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
@@ -384,12 +524,10 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
         '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
         '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
         '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-        _ => [0b000, 0b010, 0b111, 0b010, 0b000], // '+'
+        _ => [0b000, 0b010, 0b111, 0b010, 0b000],
     }
 }
 
-/// Renders an ARGB32 (big-endian per StatusNotifierItem spec) Teams squircle icon
-/// with either a meeting indicator (green/red) or a crisp numeric unread badge (1..9 / +).
 fn render_tray_icon(
     size: i32,
     unread_count: u32,
@@ -421,14 +559,12 @@ fn render_tray_icon(
             }
             let alpha = ((0.75 - outside) / 1.5).clamp(0.0, 1.0);
 
-            // Purple gradient base (#6264A7 -> #464775)
             let t = (fx + fy) / (2.0 * sf);
-            let mut r = (98.0 + (70.0 - 98.0) * t) as u8;
-            let mut g = (100.0 + (71.0 - 100.0) * t) as u8;
-            let mut b = (167.0 + (117.0 - 167.0) * t) as u8;
+            let mut r = (107.0 + (58.0 - 107.0) * t) as u8;
+            let mut g = (115.0 + (63.0 - 115.0) * t) as u8;
+            let mut b = (255.0 + (158.0 - 255.0) * t) as u8;
             let mut a = (alpha * 255.0) as u8;
 
-            // Centered 'T' glyph
             let nx = fx / sf;
             let ny = fy / sf;
             let in_top_bar = (0.22..=0.76).contains(&nx) && (0.25..=0.37).contains(&ny);
@@ -437,19 +573,14 @@ fn render_tray_icon(
                 (r, g, b, a) = (255, 255, 255, 255);
             }
 
-            // Bottom-right status badge
             if in_meeting || unread_count > 0 {
                 let dist = (fx - badge_cx).hypot(fy - badge_cy);
                 if dist <= badge_r + 1.0 {
                     if dist <= badge_r - 0.5 {
                         if in_meeting {
-                            (r, g, b) = if muted {
-                                (239, 68, 68) // red: muted in call
-                            } else {
-                                (34, 197, 94) // green: mic live in call
-                            };
+                            (r, g, b) = if muted { (239, 68, 68) } else { (34, 197, 94) };
                         } else {
-                            (r, g, b) = (234, 88, 12); // high-contrast orange unread badge
+                            (r, g, b) = (234, 88, 12);
                         }
                         a = 255;
                     } else {
@@ -465,7 +596,6 @@ fn render_tray_icon(
         }
     }
 
-    // Stamp crisp white digit (1..9 or '+') inside the unread badge when not in a meeting.
     if !in_meeting && unread_count > 0 {
         let ch = match unread_count {
             1..=9 => char::from(b'0' + unread_count as u8),
@@ -499,6 +629,27 @@ fn render_tray_icon(
     }
 
     (s as i32, s as i32, buf)
+}
+
+fn is_kde_with_plasma_applet(profile: &str) -> bool {
+    if profile != DEFAULT_PROFILE {
+        return false;
+    }
+    let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+        .map(|v| v.to_ascii_uppercase().contains("KDE"))
+        .unwrap_or(false);
+    if !is_kde {
+        return false;
+    }
+    let user_plasmoid = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from(".local/share"))
+        .join("plasma/plasmoids")
+        .join(PLASMOID_ID)
+        .join("metadata.json");
+    let sys_plasmoid = PathBuf::from("/usr/share/plasma/plasmoids")
+        .join(PLASMOID_ID)
+        .join("metadata.json");
+    user_plasmoid.exists() || sys_plasmoid.exists()
 }
 
 pub struct DesktopHandles {
@@ -583,7 +734,20 @@ pub async fn run_desktop_loop(
         }
     };
 
-    let tray_registered = if cfg.tray {
+    let cam_state = Arc::new(RwLock::new(camera::query_status()));
+    let dbus_service_registered = register_applet_service(
+        &conn,
+        profile.clone(),
+        Arc::clone(&state),
+        Arc::clone(&cam_state),
+        cmd_tx.clone(),
+        quit_tx.clone(),
+    )
+    .await;
+
+    // Avoid duplicating the tray icon when our native KDE Plasma 6 applet is installed on KDE.
+    let use_sni = cfg.tray && !is_kde_with_plasma_applet(&profile);
+    let tray_registered = if use_sni {
         register_tray(
             &conn,
             profile.clone(),
@@ -593,6 +757,9 @@ pub async fn run_desktop_loop(
         )
         .await
     } else {
+        if cfg.tray {
+            info!("KDE Plasma applet detected; serving native Plasma 6 applet via {DBUS_BUS_NAME}");
+        }
         false
     };
 
@@ -618,6 +785,9 @@ pub async fn run_desktop_loop(
     while let Some(event) = event_rx.recv().await {
         match event {
             TeamsEvent::StateChanged(st) => {
+                if dbus_service_registered {
+                    emit_applet_state(&conn, &profile, &st, &cam_state).await;
+                }
                 if tray_registered {
                     emit_tray_updates(&conn, &st).await;
                 }
@@ -639,6 +809,56 @@ pub async fn run_desktop_loop(
     }
 
     handles.release_inhibit(&conn).await;
+}
+
+async fn register_applet_service(
+    conn: &Connection,
+    profile: String,
+    state: Arc<RwLock<TeamsState>>,
+    cam_state: Arc<RwLock<CameraStatus>>,
+    cmd_tx: mpsc::Sender<TeamsCommand>,
+    quit_tx: mpsc::Sender<()>,
+) -> bool {
+    let bus_name = if profile == DEFAULT_PROFILE {
+        DBUS_BUS_NAME.to_owned()
+    } else {
+        format!("{DBUS_BUS_NAME}.{profile}")
+    };
+    let svc = TeamsDbusService {
+        profile,
+        state,
+        cam_state,
+        cmd_tx,
+        quit_tx,
+    };
+    if let Err(err) = conn.object_server().at(DBUS_OBJECT_PATH, svc).await {
+        warn!(%err, "failed to export TeamsRs D-Bus service object");
+        return false;
+    }
+    if let Err(err) = conn.request_name(bus_name.as_str()).await {
+        warn!(%err, %bus_name, "failed to acquire TeamsRs D-Bus service name");
+        return false;
+    }
+    info!(%bus_name, path = DBUS_OBJECT_PATH, "registered D-Bus applet service");
+    true
+}
+
+async fn emit_applet_state(
+    conn: &Connection,
+    profile: &str,
+    st: &TeamsState,
+    cam_state: &Arc<RwLock<CameraStatus>>,
+) {
+    let Ok(iface_ref) = conn
+        .object_server()
+        .interface::<_, TeamsDbusService>(DBUS_OBJECT_PATH)
+        .await
+    else {
+        return;
+    };
+    let cam = cam_state.read().await.clone();
+    let json = AppletSnapshot::build(profile, st, &cam).to_json();
+    let _ = TeamsDbusService::state_changed(iface_ref.signal_emitter(), &json).await;
 }
 
 async fn register_tray(
@@ -913,7 +1133,7 @@ mod tests {
     }
 
     #[test]
-    fn formats_tooltips_and_menu_items_cleanly() {
+    fn formats_tooltips_and_applet_snapshot() {
         let st = TeamsState {
             connected: true,
             unread_count: 3,
@@ -922,12 +1142,18 @@ mod tests {
             attached_pages: 1,
             minimized: true,
         };
+        let cam = CameraStatus {
+            available: true,
+            framing_supported: true,
+            framing: true,
+            background: "off".to_owned(),
+        };
         assert_eq!(
             format_tooltip_subtitle(&st),
             "In meeting (muted) · 3 unread"
         );
-        assert_eq!(format_status_header(&st), "Status: In meeting (muted)");
-        let leave_props = item_props(MENU_ID_LEAVE, &st);
-        assert!(leave_props.contains_key("enabled"));
+        let json = AppletSnapshot::build("default", &st, &cam).to_json();
+        assert!(json.contains("\"unread_count\":3"));
+        assert!(json.contains("\"camera_framing\":true"));
     }
 }

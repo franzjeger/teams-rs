@@ -247,12 +247,14 @@ pub async fn launch_browser(
     let mut cmd = match &backend {
         BrowserBackend::Native(bin) => {
             let mut c = Command::new(bin);
+            c.env("CHROME_DESKTOP", "teams-rs.desktop");
             c.args(&chrome_args);
             c
         }
         BrowserBackend::Flatpak(app_id) => {
             let mut c = Command::new("flatpak");
             c.arg("run")
+                .arg("--env=CHROME_DESKTOP=teams-rs.desktop")
                 .arg(format!("--filesystem={}", profile_dir.display()))
                 .arg(app_id)
                 .args(&chrome_args);

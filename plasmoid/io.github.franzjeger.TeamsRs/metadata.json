@@ -1,0 +1,22 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Frank Andreas Lia"
+            }
+        ],
+        "Category": "Online Services",
+        "Description": "Microsoft Teams status, unread counter, call controls, and Center Stage camera toggles",
+        "EnabledByDefault": true,
+        "Icon": "teams-rs",
+        "Id": "io.github.franzjeger.TeamsRs",
+        "License": "MIT",
+        "Name": "Microsoft Teams",
+        "Version": "0.2.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-MainScript": "ui/main.qml",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "Communications"
+}

@@ -210,7 +210,12 @@ async fn main() -> ExitCode {
         Some(Command::InstallDesktop) => match install_desktop_integration() {
             Ok(paths) => {
                 println!("Installed desktop entry: {}", paths.desktop_entry.display());
-                println!("Installed icon:          {}", paths.icon_path.display());
+                println!(
+                    "Installed icon:          {} (+ {} PNG sizes)",
+                    paths.icon_path.display(),
+                    paths.png_icons_generated
+                );
+                println!("Installed Plasma applet: {}", paths.plasmoid_dir.display());
                 println!("Installed user unit:     {}", paths.systemd_unit.display());
                 if paths.registered_msteams_handler {
                     println!(
@@ -218,7 +223,7 @@ async fn main() -> ExitCode {
                     );
                 }
                 println!(
-                    "Tip: run `systemctl --user daemon-reload && systemctl --user enable --now teams-rs` for autostart."
+                    "Tip: run `systemctl --user enable --now teams-rs` for autostart, or restart plasmashell to activate the Plasma 6 applet."
                 );
                 ExitCode::SUCCESS
             }
