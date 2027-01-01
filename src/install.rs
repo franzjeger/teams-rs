@@ -1,6 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use thiserror::Error;
+
+use crate::browser::find_in_path;
 
 const ICON_SVG: &str = include_str!("../assets/teams-rs.svg");
 
@@ -20,6 +23,7 @@ pub struct InstalledPaths {
     pub desktop_entry: PathBuf,
     pub icon_path: PathBuf,
     pub systemd_unit: PathBuf,
+    pub registered_msteams_handler: bool,
 }
 
 fn desktop_entry_path() -> PathBuf {
@@ -47,7 +51,7 @@ fn systemd_unit_path() -> PathBuf {
         .join("teams-rs.service")
 }
 
-fn write_file_creating_parents(path: &PathBuf, content: &str) -> Result<(), InstallError> {
+fn write_file_creating_parents(path: &Path, content: &str) -> Result<(), InstallError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| InstallError::Io {
             path: parent.to_path_buf(),
@@ -55,7 +59,7 @@ fn write_file_creating_parents(path: &PathBuf, content: &str) -> Result<(), Inst
         })?;
     }
     std::fs::write(path, content).map_err(|source| InstallError::Io {
-        path: path.clone(),
+        path: path.to_path_buf(),
         source,
     })
 }
@@ -70,14 +74,18 @@ pub fn install_desktop_integration() -> Result<InstalledPaths, InstallError> {
          Name=Microsoft Teams\n\
          GenericName=Team Collaboration\n\
          Comment=Modern Rust host for Microsoft Teams (teams.cloud.microsoft)\n\
-         Exec={exe_str}\n\
+         Exec={exe_str} %u\n\
          Icon=teams-rs\n\
          Terminal=false\n\
          Categories=Network;InstantMessaging;VideoConference;\n\
          StartupWMClass=teams-rs\n\
          StartupNotify=true\n\
          MimeType=x-scheme-handler/msteams;\n\
-         Actions=ToggleMute;ToggleCamera;\n\
+         Actions=ToggleWindow;ToggleMute;ToggleCamera;\n\
+         \n\
+         [Desktop Action ToggleWindow]\n\
+         Name=Show / Hide Microsoft Teams\n\
+         Exec={exe_str} toggle\n\
          \n\
          [Desktop Action ToggleMute]\n\
          Name=Toggle Microphone Mute\n\
@@ -96,7 +104,7 @@ pub fn install_desktop_integration() -> Result<InstalledPaths, InstallError> {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={exe_str}\n\
+         ExecStart={exe_str} --minimized\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
@@ -112,11 +120,35 @@ pub fn install_desktop_integration() -> Result<InstalledPaths, InstallError> {
     write_file_creating_parents(&icon_dest, ICON_SVG)?;
     write_file_creating_parents(&systemd_unit, &unit)?;
 
+    let registered_msteams_handler = register_msteams_scheme();
+    refresh_desktop_database(&desktop_entry);
+
     Ok(InstalledPaths {
         desktop_entry,
         icon_path: icon_dest,
         systemd_unit,
+        registered_msteams_handler,
     })
+}
+
+fn register_msteams_scheme() -> bool {
+    let Some(xdg_mime) = find_in_path("xdg-mime") else {
+        return false;
+    };
+    Command::new(xdg_mime)
+        .args(["default", "teams-rs.desktop", "x-scheme-handler/msteams"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn refresh_desktop_database(desktop_entry: &Path) {
+    let Some(update_db) = find_in_path("update-desktop-database") else {
+        return;
+    };
+    if let Some(dir) = desktop_entry.parent() {
+        let _ = Command::new(update_db).arg(dir).status();
+    }
 }
 
 pub fn uninstall_desktop_integration() {

@@ -1,21 +1,36 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use futures_util::StreamExt;
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, info, warn};
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::{OwnedObjectPath, Value};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, interface};
 
 use crate::cdp::{TeamsCommand, TeamsEvent, TeamsState};
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_PROFILE};
 
 const SNI_PATH: &str = "/StatusNotifierItem";
+const MENU_PATH: &str = "/MenuBar";
+
+const MENU_ID_ROOT: i32 = 0;
+const MENU_ID_SHOW_HIDE: i32 = 1;
+const MENU_ID_STATUS: i32 = 2;
+const MENU_ID_SEP_1: i32 = 3;
+const MENU_ID_MUTE: i32 = 4;
+const MENU_ID_CAMERA: i32 = 5;
+const MENU_ID_LEAVE: i32 = 6;
+const MENU_ID_SEP_2: i32 = 7;
+const MENU_ID_RELOAD: i32 = 8;
+const MENU_ID_QUIT: i32 = 9;
+
+type DbusMenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 
 #[derive(Clone)]
 struct TrayItem {
+    profile: String,
     state: Arc<RwLock<TeamsState>>,
     cmd_tx: mpsc::Sender<TeamsCommand>,
 }
@@ -28,13 +43,13 @@ impl TrayItem {
     }
 
     #[zbus(property)]
-    async fn id(&self) -> &'static str {
-        "teams-rs"
+    async fn id(&self) -> String {
+        Config::wm_class(&self.profile)
     }
 
     #[zbus(property)]
-    async fn title(&self) -> &'static str {
-        "Microsoft Teams"
+    async fn title(&self) -> String {
+        tray_title(&self.profile)
     }
 
     #[zbus(property)]
@@ -53,6 +68,11 @@ impl TrayItem {
     }
 
     #[zbus(property)]
+    async fn menu(&self) -> ObjectPath<'static> {
+        ObjectPath::from_static_str_unchecked(MENU_PATH)
+    }
+
+    #[zbus(property)]
     async fn icon_name(&self) -> &'static str {
         ""
     }
@@ -61,8 +81,8 @@ impl TrayItem {
     async fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
         let st = self.state.read().await;
         vec![render_tray_icon(
-            24,
-            st.unread_count > 0,
+            32,
+            st.unread_count,
             st.in_meeting,
             st.muted,
         )]
@@ -75,13 +95,13 @@ impl TrayItem {
         (
             String::new(),
             Vec::new(),
-            "Microsoft Teams (teams-rs)".to_owned(),
+            tray_title(&self.profile),
             subtitle,
         )
     }
 
     async fn activate(&self, _x: i32, _y: i32) {
-        let _ = self.cmd_tx.send(TeamsCommand::BringToFront).await;
+        let _ = self.cmd_tx.send(TeamsCommand::ToggleVisibility).await;
     }
 
     async fn secondary_activate(&self, _x: i32, _y: i32) {
@@ -100,6 +120,238 @@ impl TrayItem {
     async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
 }
 
+struct TrayMenu {
+    state: Arc<RwLock<TeamsState>>,
+    cmd_tx: mpsc::Sender<TeamsCommand>,
+    quit_tx: mpsc::Sender<()>,
+    revision: AtomicU32,
+}
+
+impl TrayMenu {
+    fn next_revision(&self) -> u32 {
+        // Relaxed ordering suffices: monotonic counter for DBusMenu revision notifications.
+        self.revision.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn current_revision(&self) -> u32 {
+        // Relaxed ordering suffices: informational menu revision tag.
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    async fn build_layout(&self, parent_id: i32) -> DbusMenuItem {
+        let st = self.state.read().await.clone();
+        if parent_id != MENU_ID_ROOT {
+            return (parent_id, item_props(parent_id, &st), Vec::new());
+        }
+
+        let ids = [
+            MENU_ID_SHOW_HIDE,
+            MENU_ID_STATUS,
+            MENU_ID_SEP_1,
+            MENU_ID_MUTE,
+            MENU_ID_CAMERA,
+            MENU_ID_LEAVE,
+            MENU_ID_SEP_2,
+            MENU_ID_RELOAD,
+            MENU_ID_QUIT,
+        ];
+        let children = ids
+            .into_iter()
+            .filter_map(|id| {
+                OwnedValue::try_from(Value::from((
+                    id,
+                    item_props(id, &st),
+                    Vec::<OwnedValue>::new(),
+                )))
+                .ok()
+            })
+            .collect();
+
+        let mut root_props = HashMap::new();
+        if let Ok(v) = OwnedValue::try_from(Value::from("submenu")) {
+            root_props.insert("children-display".to_owned(), v);
+        }
+        (MENU_ID_ROOT, root_props, children)
+    }
+}
+
+#[interface(name = "com.canonical.dbusmenu")]
+impl TrayMenu {
+    #[zbus(property)]
+    async fn version(&self) -> u32 {
+        3
+    }
+
+    #[zbus(property)]
+    async fn text_direction(&self) -> &'static str {
+        "ltr"
+    }
+
+    #[zbus(property)]
+    async fn status(&self) -> &'static str {
+        "normal"
+    }
+
+    #[zbus(property)]
+    async fn icon_theme_path(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    async fn get_layout(
+        &self,
+        parent_id: i32,
+        _recursion_depth: i32,
+        _property_names: Vec<String>,
+    ) -> (u32, DbusMenuItem) {
+        (self.current_revision(), self.build_layout(parent_id).await)
+    }
+
+    async fn get_group_properties(
+        &self,
+        ids: Vec<i32>,
+        _property_names: Vec<String>,
+    ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+        let st = self.state.read().await.clone();
+        ids.into_iter()
+            .map(|id| (id, item_props(id, &st)))
+            .collect()
+    }
+
+    async fn get_property(&self, id: i32, name: String) -> OwnedValue {
+        let st = self.state.read().await.clone();
+        item_props(id, &st)
+            .remove(&name)
+            .unwrap_or_else(|| OwnedValue::from(0i32))
+    }
+
+    async fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+        if event_id != "clicked" {
+            return;
+        }
+        match id {
+            MENU_ID_SHOW_HIDE => {
+                let _ = self.cmd_tx.send(TeamsCommand::ToggleVisibility).await;
+            }
+            MENU_ID_MUTE => {
+                let _ = self.cmd_tx.send(TeamsCommand::ToggleMute).await;
+            }
+            MENU_ID_CAMERA => {
+                let _ = self.cmd_tx.send(TeamsCommand::ToggleCamera).await;
+            }
+            MENU_ID_LEAVE => {
+                let _ = self.cmd_tx.send(TeamsCommand::LeaveCall).await;
+            }
+            MENU_ID_RELOAD => {
+                let _ = self.cmd_tx.send(TeamsCommand::Reload).await;
+            }
+            MENU_ID_QUIT => {
+                let _ = self.quit_tx.send(()).await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn about_to_show(&self, _id: i32) -> bool {
+        true
+    }
+
+    #[zbus(signal)]
+    async fn layout_updated(
+        emitter: &SignalEmitter<'_>,
+        revision: u32,
+        parent: i32,
+    ) -> zbus::Result<()>;
+}
+
+fn insert_str(map: &mut HashMap<String, OwnedValue>, k: &str, v: &str) {
+    if let Ok(ov) = OwnedValue::try_from(Value::from(v)) {
+        map.insert(k.to_owned(), ov);
+    }
+}
+
+fn insert_bool(map: &mut HashMap<String, OwnedValue>, k: &str, v: bool) {
+    map.insert(k.to_owned(), OwnedValue::from(v));
+}
+
+fn item_props(id: i32, st: &TeamsState) -> HashMap<String, OwnedValue> {
+    let mut map = HashMap::new();
+    match id {
+        MENU_ID_SHOW_HIDE => {
+            let label = if st.minimized {
+                "Show Microsoft Teams"
+            } else {
+                "Hide Microsoft Teams"
+            };
+            insert_str(&mut map, "label", label);
+            insert_bool(&mut map, "enabled", true);
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_STATUS => {
+            insert_str(&mut map, "label", &format_status_header(st));
+            insert_bool(&mut map, "enabled", false);
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_SEP_1 | MENU_ID_SEP_2 => {
+            insert_str(&mut map, "type", "separator");
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_MUTE => {
+            let label = if st.in_meeting && st.muted {
+                "Unmute Microphone"
+            } else {
+                "Mute / Unmute Microphone"
+            };
+            insert_str(&mut map, "label", label);
+            insert_bool(&mut map, "enabled", true);
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_CAMERA => {
+            insert_str(&mut map, "label", "Toggle Camera");
+            insert_bool(&mut map, "enabled", true);
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_LEAVE => {
+            insert_str(&mut map, "label", "Leave Call");
+            insert_bool(&mut map, "enabled", st.in_meeting);
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_RELOAD => {
+            insert_str(&mut map, "label", "Reload Teams");
+            insert_bool(&mut map, "enabled", true);
+            insert_bool(&mut map, "visible", true);
+        }
+        MENU_ID_QUIT => {
+            insert_str(&mut map, "label", "Quit Microsoft Teams");
+            insert_bool(&mut map, "enabled", true);
+            insert_bool(&mut map, "visible", true);
+        }
+        _ => {}
+    }
+    map
+}
+
+fn tray_title(profile: &str) -> String {
+    if profile == DEFAULT_PROFILE {
+        "Microsoft Teams".to_owned()
+    } else {
+        format!("Microsoft Teams ({profile})")
+    }
+}
+
+fn format_status_header(st: &TeamsState) -> String {
+    if !st.connected {
+        return "Status: Connecting…".to_owned();
+    }
+    if st.in_meeting {
+        let mic = if st.muted { "muted" } else { "mic live" };
+        return format!("Status: In meeting ({mic})");
+    }
+    if st.unread_count > 0 {
+        return format!("Status: {} unread", st.unread_count);
+    }
+    "Status: Ready".to_owned()
+}
+
 fn format_tooltip_subtitle(st: &TeamsState) -> String {
     if !st.connected {
         return "Connecting…".to_owned();
@@ -112,24 +364,47 @@ fn format_tooltip_subtitle(st: &TeamsState) -> String {
         return format!("In meeting ({mic}) · Middle-click to mute");
     }
     if st.unread_count > 0 {
-        return format!("{} unread message(s) · Click to open", st.unread_count);
+        return format!(
+            "{} unread message(s) · Click to toggle window",
+            st.unread_count
+        );
     }
-    "Click to open · Middle-click to toggle mute".to_owned()
+    "Click to toggle window · Middle-click to mute".to_owned()
 }
 
-/// Renders a crisp ARGB32 (big-endian per StatusNotifierItem spec) Teams squircle icon
-/// with an optional unread/meeting status dot in the bottom-right corner.
+// Crisp 3x5 bitmap glyphs for unread counts 1..=9 and '+' (for >9).
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch {
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        _ => [0b000, 0b010, 0b111, 0b010, 0b000], // '+'
+    }
+}
+
+/// Renders an ARGB32 (big-endian per StatusNotifierItem spec) Teams squircle icon
+/// with either a meeting indicator (green/red) or a crisp numeric unread badge (1..9 / +).
 fn render_tray_icon(
     size: i32,
-    has_unread: bool,
+    unread_count: u32,
     in_meeting: bool,
     muted: bool,
 ) -> (i32, i32, Vec<u8>) {
-    let s = size.max(16) as usize;
+    let s = size.max(24) as usize;
     let mut buf = vec![0u8; s * s * 4];
     let sf = s as f32;
     let pad = 1.5;
     let radius = sf * 0.22;
+
+    let badge_cx = (sf * 0.72).round();
+    let badge_cy = (sf * 0.72).round();
+    let badge_r = if in_meeting { sf * 0.21 } else { sf * 0.26 };
 
     for y in 0..s {
         for x in 0..s {
@@ -137,11 +412,10 @@ fn render_tray_icon(
             let fy = y as f32 + 0.5;
             let idx = (y * s + x) * 4;
 
-            // Signed distance to rounded rectangle for crisp anti-aliased squircle.
             let half = sf * 0.5 - pad;
             let dx = (fx - sf * 0.5).abs() - (half - radius);
             let dy = (fy - sf * 0.5).abs() - (half - radius);
-            let outside = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - radius;
+            let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
             if outside > 0.75 {
                 continue;
             }
@@ -154,50 +428,76 @@ fn render_tray_icon(
             let mut b = (167.0 + (117.0 - 167.0) * t) as u8;
             let mut a = (alpha * 255.0) as u8;
 
-            // Crisp centered 'T' glyph
+            // Centered 'T' glyph
             let nx = fx / sf;
             let ny = fy / sf;
-            let in_top_bar = (0.24..=0.76).contains(&nx) && (0.27..=0.39).contains(&ny);
-            let in_stem = (0.44..=0.56).contains(&nx) && (0.39..=0.75).contains(&ny);
+            let in_top_bar = (0.22..=0.76).contains(&nx) && (0.25..=0.37).contains(&ny);
+            let in_stem = (0.43..=0.55).contains(&nx) && (0.37..=0.74).contains(&ny);
             if in_top_bar || in_stem {
-                r = 255;
-                g = 255;
-                b = 255;
-                a = 255;
+                (r, g, b, a) = (255, 255, 255, 255);
             }
 
-            // Bottom-right status dot: red/green for live meeting, amber-red for unread.
-            if in_meeting || has_unread {
-                let cx = sf * 0.77;
-                let cy = sf * 0.77;
-                let dist = (fx - cx).hypot(fy - cy);
-                let dot_r = sf * 0.21;
-                if dist <= dot_r + 1.0 {
-                    if dist <= dot_r - 0.5 {
+            // Bottom-right status badge
+            if in_meeting || unread_count > 0 {
+                let dist = (fx - badge_cx).hypot(fy - badge_cy);
+                if dist <= badge_r + 1.0 {
+                    if dist <= badge_r - 0.5 {
                         if in_meeting {
-                            if muted {
-                                (r, g, b) = (239, 68, 68); // red: muted in call
+                            (r, g, b) = if muted {
+                                (239, 68, 68) // red: muted in call
                             } else {
-                                (r, g, b) = (34, 197, 94); // green: live mic in call
-                            }
+                                (34, 197, 94) // green: mic live in call
+                            };
                         } else {
-                            (r, g, b) = (249, 115, 22); // orange: unread messages
+                            (r, g, b) = (234, 88, 12); // high-contrast orange unread badge
                         }
                         a = 255;
                     } else {
-                        // Subtle dark ring around dot for contrast
-                        (r, g, b, a) = (24, 24, 32, 230);
+                        (r, g, b, a) = (20, 20, 28, 235);
                     }
                 }
             }
 
-            // StatusNotifierItem expects network byte order ARGB32.
             buf[idx] = a;
             buf[idx + 1] = r;
             buf[idx + 2] = g;
             buf[idx + 3] = b;
         }
     }
+
+    // Stamp crisp white digit (1..9 or '+') inside the unread badge when not in a meeting.
+    if !in_meeting && unread_count > 0 {
+        let ch = match unread_count {
+            1..=9 => char::from(b'0' + unread_count as u8),
+            _ => '+',
+        };
+        let bitmap = glyph_3x5(ch);
+        let scale = if s >= 32 { 2usize } else { 1usize };
+        let gw = 3 * scale;
+        let gh = 5 * scale;
+        let origin_x = (badge_cx as usize).saturating_sub(gw / 2);
+        let origin_y = (badge_cy as usize).saturating_sub(gh / 2);
+        for (row_idx, &row_bits) in bitmap.iter().enumerate() {
+            for col_idx in 0..3 {
+                if (row_bits >> (2 - col_idx)) & 1 == 1 {
+                    for dy in 0..scale {
+                        for dx in 0..scale {
+                            let px = origin_x + col_idx * scale + dx;
+                            let py = origin_y + row_idx * scale + dy;
+                            if px < s && py < s {
+                                let idx = (py * s + px) * 4;
+                                buf[idx] = 255;
+                                buf[idx + 1] = 255;
+                                buf[idx + 2] = 255;
+                                buf[idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     (s as i32, s as i32, buf)
 }
 
@@ -268,8 +568,10 @@ fn next_portal_token(prefix: &str) -> String {
 
 pub async fn run_desktop_loop(
     cfg: Config,
+    profile: String,
     state: Arc<RwLock<TeamsState>>,
     cmd_tx: mpsc::Sender<TeamsCommand>,
+    quit_tx: mpsc::Sender<()>,
     mut event_rx: mpsc::Receiver<TeamsEvent>,
 ) {
     let conn = match Connection::session().await {
@@ -282,7 +584,14 @@ pub async fn run_desktop_loop(
     };
 
     let tray_registered = if cfg.tray {
-        register_tray(&conn, Arc::clone(&state), cmd_tx.clone()).await
+        register_tray(
+            &conn,
+            profile.clone(),
+            Arc::clone(&state),
+            cmd_tx.clone(),
+            quit_tx,
+        )
+        .await
     } else {
         false
     };
@@ -323,7 +632,7 @@ pub async fn run_desktop_loop(
             }
             TeamsEvent::Notification { title, body, tag } => {
                 if cfg.native_notifications {
-                    send_desktop_notification(&conn, &title, &body, &tag).await;
+                    send_desktop_notification(&conn, &profile, &title, &body, &tag).await;
                 }
             }
         }
@@ -334,10 +643,27 @@ pub async fn run_desktop_loop(
 
 async fn register_tray(
     conn: &Connection,
+    profile: String,
     state: Arc<RwLock<TeamsState>>,
     cmd_tx: mpsc::Sender<TeamsCommand>,
+    quit_tx: mpsc::Sender<()>,
 ) -> bool {
-    let item = TrayItem { state, cmd_tx };
+    let menu = TrayMenu {
+        state: Arc::clone(&state),
+        cmd_tx: cmd_tx.clone(),
+        quit_tx,
+        revision: AtomicU32::new(1),
+    };
+    if let Err(err) = conn.object_server().at(MENU_PATH, menu).await {
+        warn!(%err, "failed to export DBusMenu object");
+        return false;
+    }
+
+    let item = TrayItem {
+        profile,
+        state,
+        cmd_tx,
+    };
     if let Err(err) = conn.object_server().at(SNI_PATH, item).await {
         warn!(%err, "failed to export StatusNotifierItem object");
         return false;
@@ -360,7 +686,7 @@ async fn register_tray(
         .await
     {
         Ok(_) => {
-            info!(%service_name, "registered StatusNotifierItem tray icon");
+            info!(%service_name, "registered StatusNotifierItem tray icon + DBusMenu");
             true
         }
         Err(err) => {
@@ -371,25 +697,39 @@ async fn register_tray(
 }
 
 async fn emit_tray_updates(conn: &Connection, st: &TeamsState) {
-    let Ok(iface_ref) = conn
+    if let Ok(iface_ref) = conn
         .object_server()
         .interface::<_, TrayItem>(SNI_PATH)
         .await
-    else {
-        return;
-    };
-    let emitter = iface_ref.signal_emitter();
-    let status = if st.in_meeting || st.unread_count > 0 {
-        "NeedsAttention"
-    } else {
-        "Active"
-    };
-    let _ = TrayItem::new_icon(emitter).await;
-    let _ = TrayItem::new_tool_tip(emitter).await;
-    let _ = TrayItem::new_status(emitter, status).await;
+    {
+        let emitter = iface_ref.signal_emitter();
+        let status = if st.in_meeting || st.unread_count > 0 {
+            "NeedsAttention"
+        } else {
+            "Active"
+        };
+        let _ = TrayItem::new_icon(emitter).await;
+        let _ = TrayItem::new_tool_tip(emitter).await;
+        let _ = TrayItem::new_status(emitter, status).await;
+    }
+
+    if let Ok(menu_ref) = conn
+        .object_server()
+        .interface::<_, TrayMenu>(MENU_PATH)
+        .await
+    {
+        let rev = menu_ref.get().await.next_revision();
+        let _ = TrayMenu::layout_updated(menu_ref.signal_emitter(), rev, MENU_ID_ROOT).await;
+    }
 }
 
-async fn send_desktop_notification(conn: &Connection, title: &str, body: &str, tag: &str) {
+async fn send_desktop_notification(
+    conn: &Connection,
+    profile: &str,
+    title: &str,
+    body: &str,
+    tag: &str,
+) {
     let actions: Vec<&str> = vec!["default", "Open Teams"];
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from("teams-rs"));
@@ -398,6 +738,7 @@ async fn send_desktop_notification(conn: &Connection, title: &str, body: &str, t
         hints.insert("x-teams-rs-tag", Value::from(tag));
     }
 
+    let app_name = tray_title(profile);
     let res = conn
         .call_method(
             Some("org.freedesktop.Notifications"),
@@ -405,7 +746,7 @@ async fn send_desktop_notification(conn: &Connection, title: &str, body: &str, t
             Some("org.freedesktop.Notifications"),
             "Notify",
             &(
-                "Microsoft Teams",
+                app_name.as_str(),
                 0u32,
                 "teams-rs",
                 title,
@@ -491,7 +832,7 @@ async fn run_global_shortcuts(conn: Connection, cmd_tx: mpsc::Sender<TeamsComman
             Ok(Some(sig)) => {
                 match sig
                     .body()
-                    .deserialize::<(u32, HashMap<String, zbus::zvariant::OwnedValue>)>()
+                    .deserialize::<(u32, HashMap<String, OwnedValue>)>()
                 {
                     Ok((0, results)) => results
                         .get("session_handle")
@@ -540,12 +881,10 @@ async fn run_global_shortcuts(conn: Connection, cmd_tx: mpsc::Sender<TeamsComman
     };
 
     while let Some(sig) = activated.next().await {
-        if let Ok((_session, shortcut_id, _timestamp, _options)) = sig.body().deserialize::<(
-            OwnedObjectPath,
-            String,
-            u64,
-            HashMap<String, zbus::zvariant::OwnedValue>,
-        )>() {
+        if let Ok((_session, shortcut_id, _timestamp, _options)) =
+            sig.body()
+                .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>()
+        {
             match shortcut_id.as_str() {
                 "toggle-mute" => {
                     let _ = cmd_tx.send(TeamsCommand::ToggleMute).await;
@@ -564,26 +903,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_valid_argb32_tray_icon() {
-        let (w, h, bytes) = render_tray_icon(24, true, false, false);
-        assert_eq!(w, 24);
-        assert_eq!(h, 24);
-        assert_eq!(bytes.len(), 24 * 24 * 4);
-        assert!(bytes.iter().any(|&b| b > 0));
+    fn renders_valid_argb32_tray_icon_with_numeric_badge() {
+        let (w, h, bytes_empty) = render_tray_icon(32, 0, false, false);
+        let (w2, h2, bytes_unread) = render_tray_icon(32, 5, false, false);
+        assert_eq!((w, h), (32, 32));
+        assert_eq!((w2, h2), (32, 32));
+        assert_eq!(bytes_empty.len(), 32 * 32 * 4);
+        assert_ne!(bytes_empty, bytes_unread);
     }
 
     #[test]
-    fn formats_tooltips_cleanly() {
+    fn formats_tooltips_and_menu_items_cleanly() {
         let st = TeamsState {
             connected: true,
             unread_count: 3,
             in_meeting: true,
             muted: true,
             attached_pages: 1,
+            minimized: true,
         };
         assert_eq!(
             format_tooltip_subtitle(&st),
             "In meeting (muted) · 3 unread"
         );
+        assert_eq!(format_status_header(&st), "Status: In meeting (muted)");
+        let leave_props = item_props(MENU_ID_LEAVE, &st);
+        assert!(leave_props.contains_key("enabled"));
     }
 }

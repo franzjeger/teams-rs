@@ -141,7 +141,7 @@ pub fn list_available_backends() -> Vec<BrowserBackend> {
     found
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
+pub fn find_in_path(bin: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(bin);
@@ -186,12 +186,18 @@ fn ensure_private_dir(path: &Path) -> Result<(), BrowserError> {
     Ok(())
 }
 
-fn build_chromium_args(cfg: &Config, profile_dir: &Path) -> Vec<String> {
+fn build_chromium_args(
+    cfg: &Config,
+    profile_name: &str,
+    profile_dir: &Path,
+    launch_url: &str,
+) -> Vec<String> {
+    let wm_class = Config::wm_class(profile_name);
     let mut args = vec![
-        format!("--app={}", cfg.url),
+        format!("--app={launch_url}"),
         format!("--user-data-dir={}", profile_dir.display()),
-        "--class=teams-rs".to_owned(),
-        "--name=teams-rs".to_owned(),
+        format!("--class={wm_class}"),
+        format!("--name={wm_class}"),
         "--remote-debugging-port=0".to_owned(),
         "--remote-allow-origins=http://127.0.0.1".to_owned(),
         "--no-first-run".to_owned(),
@@ -221,9 +227,13 @@ fn build_chromium_args(cfg: &Config, profile_dir: &Path) -> Vec<String> {
     args
 }
 
-pub async fn launch_browser(cfg: &Config) -> Result<BrowserProcess, BrowserError> {
+pub async fn launch_browser(
+    cfg: &Config,
+    profile_name: &str,
+    launch_url: &str,
+) -> Result<BrowserProcess, BrowserError> {
     let backend = discover_browser(&cfg.browser)?;
-    let profile_dir = Config::profile_dir();
+    let profile_dir = Config::profile_dir(profile_name);
     ensure_private_dir(&profile_dir)?;
 
     let active_port_file = profile_dir.join("DevToolsActivePort");
@@ -231,8 +241,8 @@ pub async fn launch_browser(cfg: &Config) -> Result<BrowserProcess, BrowserError
     let _ = std::fs::remove_file(&active_port_file);
     let launch_started = SystemTime::now();
 
-    let chrome_args = build_chromium_args(cfg, &profile_dir);
-    info!(%backend, url = %cfg.url, "launching isolated Chromium Teams host");
+    let chrome_args = build_chromium_args(cfg, profile_name, &profile_dir, launch_url);
+    info!(%backend, profile = profile_name, url = launch_url, "launching isolated Chromium Teams host");
 
     let mut cmd = match &backend {
         BrowserBackend::Native(bin) => {
@@ -368,15 +378,20 @@ mod tests {
     }
 
     #[test]
-    fn builds_isolated_app_args() {
+    fn builds_isolated_app_args_per_profile() {
         let cfg = Config::default();
-        let args = build_chromium_args(&cfg, Path::new("/tmp/teams-profile"));
+        let args = build_chromium_args(
+            &cfg,
+            "kunde",
+            Path::new("/tmp/teams-profile"),
+            "https://teams.cloud.microsoft",
+        );
         assert!(
             args.iter()
                 .any(|a| a == "--app=https://teams.cloud.microsoft")
         );
         assert!(args.iter().any(|a| a == "--remote-debugging-port=0"));
-        assert!(args.iter().any(|a| a == "--class=teams-rs"));
+        assert!(args.iter().any(|a| a == "--class=teams-rs-kunde"));
         assert!(
             args.iter()
                 .any(|a| a.starts_with("--enable-features=") && a.contains("WebRtcPipeWireCamera"))

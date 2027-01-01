@@ -1,4 +1,5 @@
 mod browser;
+mod camera;
 mod cdp;
 mod config;
 mod desktop;
@@ -8,7 +9,7 @@ mod ipc;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -17,7 +18,7 @@ use crate::browser::{
     browser_version, discover_browser, is_wayland_session, launch_browser, list_available_backends,
 };
 use crate::cdp::{CdpConfig, TeamsCommand, TeamsEvent, TeamsState, run_cdp_loop};
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_PROFILE, normalize_teams_url, validate_profile_name};
 use crate::desktop::run_desktop_loop;
 use crate::install::{install_desktop_integration, uninstall_desktop_integration};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer, send_request};
@@ -29,6 +30,10 @@ use crate::ipc::{IpcRequest, IpcResponse, IpcServer, send_request};
     about = "Modern pure-Rust Linux host for Microsoft Teams (teams.cloud.microsoft)"
 )]
 struct Cli {
+    /// Isolated profile / tenant name (default: "default")
+    #[arg(long, global = true, default_value = DEFAULT_PROFILE)]
+    profile: String,
+
     /// Override browser backend (e.g. "chromium", "google-chrome-stable", "flatpak:com.google.Chrome")
     #[arg(long, global = true)]
     browser: Option<String>,
@@ -36,6 +41,14 @@ struct Cli {
     /// Override Teams URL (default: https://teams.cloud.microsoft)
     #[arg(long, global = true)]
     url: Option<String>,
+
+    /// Start minimized in the system tray
+    #[arg(long, global = true)]
+    minimized: bool,
+
+    /// Optional msteams:// or https://teams.cloud.microsoft/... link to open
+    #[arg(value_name = "MSTEAMS_URL")]
+    open_url: Option<String>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -47,6 +60,12 @@ enum Command {
     Status,
     /// Bring the running Teams window to the front
     Raise,
+    /// Minimize the running Teams window to the system tray
+    Hide,
+    /// Toggle Teams window visibility (show / hide)
+    Toggle,
+    /// Open a Teams meeting or chat URL (msteams:// or https://teams.cloud.microsoft/...)
+    Open { url: String },
     /// Toggle microphone mute in the active Teams call
     ToggleMute,
     /// Toggle camera in the active Teams call
@@ -57,20 +76,56 @@ enum Command {
     Reload,
     /// Cleanly stop the running teams-rs instance
     Quit,
-    /// Inspect browser backends, Wayland/PipeWire session, and config paths
+    /// Control PipeWire / Apple Silicon Center Stage camera pipeline (aurora-camera-denoise)
+    Camera {
+        #[command(subcommand)]
+        action: CameraCommand,
+    },
+    /// Inspect browser backends, PipeWire camera pipeline, Wayland session, and paths
     Doctor,
     /// Write a default config.toml if one does not exist
     InitConfig,
-    /// Install XDG desktop entry, icon, and systemd user service
+    /// Install XDG desktop entry (%u msteams:// handler), icon, and systemd user service
     InstallDesktop,
     /// Remove XDG desktop entry, icon, and systemd user service
     UninstallDesktop,
+}
+
+#[derive(Debug, Subcommand)]
+enum CameraCommand {
+    /// Print live aurora-camera-denoise & Center Stage status
+    Status,
+    /// Control Center Stage automatic face tracking
+    Framing { mode: ToggleMode },
+    /// Control hardware PipeWire camera background blur
+    Background { mode: BackgroundMode },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ToggleMode {
+    On,
+    Off,
+    Toggle,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BackgroundMode {
+    Off,
+    Blur,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
     let cli = Cli::parse();
+
+    let profile = match validate_profile_name(&cli.profile) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let mut cfg = match Config::load() {
         Ok(c) => c,
@@ -83,24 +138,65 @@ async fn main() -> ExitCode {
     if let Some(browser) = cli.browser {
         cfg.browser = browser;
     }
+    if cli.minimized {
+        cfg.start_minimized = true;
+    }
     if let Some(url) = cli.url {
-        cfg.url = url;
-        if let Err(err) = cfg.validate() {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
+        match normalize_teams_url(&url) {
+            Ok(normalized) => cfg.url = normalized,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
         }
     }
 
     match cli.command {
-        None => run_host(cfg).await,
-        Some(Command::Status) => run_ipc_command(IpcRequest::Status).await,
-        Some(Command::Raise) => run_ipc_command(IpcRequest::Raise).await,
-        Some(Command::ToggleMute) => run_ipc_command(IpcRequest::ToggleMute).await,
-        Some(Command::ToggleCamera) => run_ipc_command(IpcRequest::ToggleCamera).await,
-        Some(Command::LeaveCall) => run_ipc_command(IpcRequest::LeaveCall).await,
-        Some(Command::Reload) => run_ipc_command(IpcRequest::Reload).await,
-        Some(Command::Quit) => run_ipc_command(IpcRequest::Quit).await,
-        Some(Command::Doctor) => run_doctor(&cfg),
+        None => {
+            let open_url = match cli.open_url {
+                Some(raw) => match normalize_teams_url(&raw) {
+                    Ok(u) => Some(u),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
+            run_host(cfg, profile, open_url).await
+        }
+        Some(Command::Status) => run_ipc_command(&profile, IpcRequest::Status).await,
+        Some(Command::Raise) => run_ipc_command(&profile, IpcRequest::Raise).await,
+        Some(Command::Hide) => run_ipc_command(&profile, IpcRequest::Hide).await,
+        Some(Command::Toggle) => run_ipc_command(&profile, IpcRequest::ToggleVisibility).await,
+        Some(Command::Open { url }) => match normalize_teams_url(&url) {
+            Ok(normalized) => {
+                if send_request(
+                    &profile,
+                    &IpcRequest::Navigate {
+                        url: normalized.clone(),
+                    },
+                )
+                .await
+                .is_ok()
+                {
+                    ExitCode::SUCCESS
+                } else {
+                    run_host(cfg, profile, Some(normalized)).await
+                }
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Some(Command::ToggleMute) => run_ipc_command(&profile, IpcRequest::ToggleMute).await,
+        Some(Command::ToggleCamera) => run_ipc_command(&profile, IpcRequest::ToggleCamera).await,
+        Some(Command::LeaveCall) => run_ipc_command(&profile, IpcRequest::LeaveCall).await,
+        Some(Command::Reload) => run_ipc_command(&profile, IpcRequest::Reload).await,
+        Some(Command::Quit) => run_ipc_command(&profile, IpcRequest::Quit).await,
+        Some(Command::Camera { action }) => run_camera_command(action),
+        Some(Command::Doctor) => run_doctor(&cfg, &profile),
         Some(Command::InitConfig) => match Config::write_default_if_missing() {
             Ok(path) => {
                 println!("Config ready at {}", path.display());
@@ -116,8 +212,13 @@ async fn main() -> ExitCode {
                 println!("Installed desktop entry: {}", paths.desktop_entry.display());
                 println!("Installed icon:          {}", paths.icon_path.display());
                 println!("Installed user unit:     {}", paths.systemd_unit.display());
+                if paths.registered_msteams_handler {
+                    println!(
+                        "Registered handler:      x-scheme-handler/msteams -> teams-rs.desktop"
+                    );
+                }
                 println!(
-                    "Tip: run `systemctl --user daemon-reload` to enable autostart if desired."
+                    "Tip: run `systemctl --user daemon-reload && systemctl --user enable --now teams-rs` for autostart."
                 );
                 ExitCode::SUCCESS
             }
@@ -142,8 +243,33 @@ fn init_tracing() {
         .init();
 }
 
-async fn run_ipc_command(req: IpcRequest) -> ExitCode {
-    match send_request(&req).await {
+fn run_camera_command(action: CameraCommand) -> ExitCode {
+    let arg = match action {
+        CameraCommand::Status => "status",
+        CameraCommand::Framing { mode } => match mode {
+            ToggleMode::On => "framing=on",
+            ToggleMode::Off => "framing=off",
+            ToggleMode::Toggle => "framing=toggle",
+        },
+        CameraCommand::Background { mode } => match mode {
+            BackgroundMode::Off => "background=off",
+            BackgroundMode::Blur => "background=blur",
+        },
+    };
+    match camera::run_ctl(arg) {
+        Ok(out) => {
+            println!("{out}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run_ipc_command(profile: &str, req: IpcRequest) -> ExitCode {
+    match send_request(profile, &req).await {
         Ok(IpcResponse::Ack) => ExitCode::SUCCESS,
         Ok(IpcResponse::Status { state }) => {
             println!(
@@ -163,14 +289,18 @@ async fn run_ipc_command(req: IpcRequest) -> ExitCode {
     }
 }
 
-fn run_doctor(cfg: &Config) -> ExitCode {
+fn run_doctor(cfg: &Config, profile: &str) -> ExitCode {
     println!("teams-rs {}", env!("CARGO_PKG_VERSION"));
+    println!("  Profile:         {profile}");
     println!("  Teams URL:       {}", cfg.url);
     println!("  Config path:     {}", Config::config_path().display());
-    println!("  Profile dir:     {}", Config::profile_dir().display());
+    println!(
+        "  Profile dir:     {}",
+        Config::profile_dir(profile).display()
+    );
     println!(
         "  Control socket:  {}",
-        Config::control_socket_path().display()
+        Config::control_socket_path(profile).display()
     );
     println!(
         "  Session:         {}",
@@ -180,6 +310,24 @@ fn run_doctor(cfg: &Config) -> ExitCode {
             "X11 / headless"
         }
     );
+
+    if camera::has_aurora_denoise() {
+        if let Some(conf) = camera::print_denoise_config() {
+            println!("  Camera denoise:  {conf}");
+        }
+        if let Ok(ctl) = camera::run_ctl("status") {
+            println!("  Camera status:   {ctl}");
+        }
+    } else {
+        println!(
+            "  PipeWire camera: {}",
+            if cfg.pipewire {
+                "enabled (WebRtcPipeWireCamera)"
+            } else {
+                "disabled"
+            }
+        );
+    }
 
     let backends = list_available_backends();
     if backends.is_empty() {
@@ -206,14 +354,26 @@ fn run_doctor(cfg: &Config) -> ExitCode {
     }
 }
 
-async fn run_host(cfg: Config) -> ExitCode {
-    // Single-instance check: if an instance is already running, raise its window and exit.
-    if send_request(&IpcRequest::Raise).await.is_ok() {
-        info!("existing teams-rs instance raised");
+async fn run_host(cfg: Config, profile: String, open_url: Option<String>) -> ExitCode {
+    // Single-instance handoff per profile: either navigate an active instance or raise it.
+    if let Some(ref url) = open_url {
+        if send_request(&profile, &IpcRequest::Navigate { url: url.clone() })
+            .await
+            .is_ok()
+        {
+            info!(%profile, %url, "forwarded Teams link to running instance");
+            return ExitCode::SUCCESS;
+        }
+    } else if send_request(&profile, &IpcRequest::Raise).await.is_ok() {
+        info!(%profile, "existing teams-rs instance raised");
         return ExitCode::SUCCESS;
     }
 
-    let ipc_server = match IpcServer::bind() {
+    if let Some(enabled) = cfg.center_stage {
+        camera::sync_center_stage(enabled);
+    }
+
+    let ipc_server = match IpcServer::bind(&profile) {
         Ok(s) => s,
         Err(err) => {
             error!(%err, "failed to bind control socket");
@@ -222,7 +382,8 @@ async fn run_host(cfg: Config) -> ExitCode {
         }
     };
 
-    let mut browser = match launch_browser(&cfg).await {
+    let launch_url = open_url.as_deref().unwrap_or(&cfg.url);
+    let mut browser = match launch_browser(&cfg, &profile, launch_url).await {
         Ok(b) => b,
         Err(err) => {
             error!(%err, "failed to start browser host");
@@ -234,12 +395,14 @@ async fn run_host(cfg: Config) -> ExitCode {
     let state = Arc::new(RwLock::new(TeamsState::default()));
     let (cmd_tx, cmd_rx) = mpsc::channel::<TeamsCommand>(32);
     let (event_tx, event_rx) = mpsc::channel::<TeamsEvent>(64);
-    let (quit_tx, mut quit_rx) = mpsc::channel::<()>(1);
+    let (quit_tx, mut quit_rx) = mpsc::channel::<()>(2);
 
     let desktop_handle = tokio::spawn(run_desktop_loop(
         cfg.clone(),
+        profile.clone(),
         Arc::clone(&state),
         cmd_tx.clone(),
+        quit_tx.clone(),
         event_rx,
     ));
 
@@ -248,11 +411,10 @@ async fn run_host(cfg: Config) -> ExitCode {
     let cdp_cfg = CdpConfig {
         ws_url: browser.endpoint.ws_url(),
         native_notifications: cfg.native_notifications,
+        start_minimized: cfg.start_minimized,
         custom_css: cfg.load_custom_css(),
     };
-    let cdp_handle = tokio::spawn(run_cdp_loop(cdp_cfg, Arc::clone(&state), cmd_rx, event_tx));
-
-    let mut cdp_handle = cdp_handle;
+    let mut cdp_handle = tokio::spawn(run_cdp_loop(cdp_cfg, Arc::clone(&state), cmd_rx, event_tx));
 
     tokio::select! {
         status = browser.child.wait() => {
@@ -264,7 +426,7 @@ async fn run_host(cfg: Config) -> ExitCode {
             }
         }
         _ = quit_rx.recv() => {
-            info!("received quit command over IPC");
+            info!("received quit command");
         }
         _ = shutdown_signal() => {
             info!("received shutdown signal");

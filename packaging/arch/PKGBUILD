@@ -1,17 +1,18 @@
 # Maintainer: Frank Andreas Lia <232367731+franzjeger@users.noreply.github.com>
 pkgname=teams-rs
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Modern pure-Rust Linux host for Microsoft Teams (teams.cloud.microsoft) via system Chromium/Chrome, CDP, Wayland, and XDG Portals"
+pkgdesc="Modern pure-Rust Linux host for Microsoft Teams (teams.cloud.microsoft) via system Chromium/Chrome, CDP, Wayland, PipeWire, and XDG Portals"
 arch=('x86_64' 'aarch64')
 url="https://github.com/franzjeger/teams-rs"
 license=('MIT')
 depends=('gcc-libs' 'glibc')
 makedepends=('cargo' 'git')
 optdepends=(
-  'chromium: recommended system Chromium engine (auto-updated via pacman)'
+  'chromium: recommended native Chromium engine (auto-updated via pacman, zero Flatpak camera portal friction)'
   'google-chrome: alternative Chromium engine'
   'flatpak: supports Flatpak com.google.Chrome or org.chromium.Chromium'
+  'aurora-camera-denoise: Apple Silicon ANE/AVE low-light camera denoising & Center Stage framing'
 )
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')
@@ -42,4 +43,31 @@ package() {
   install -Dm644 "assets/teams-rs.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/teams-rs.svg"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/teams-rs.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Microsoft Teams
+GenericName=Team Collaboration
+Comment=Modern Rust host for Microsoft Teams (teams.cloud.microsoft)
+Exec=/usr/bin/teams-rs %u
+Icon=teams-rs
+Terminal=false
+Categories=Network;InstantMessaging;VideoConference;
+StartupWMClass=teams-rs
+StartupNotify=true
+MimeType=x-scheme-handler/msteams;
+Actions=ToggleWindow;ToggleMute;ToggleCamera;
+
+[Desktop Action ToggleWindow]
+Name=Show / Hide Microsoft Teams
+Exec=/usr/bin/teams-rs toggle
+
+[Desktop Action ToggleMute]
+Name=Toggle Microphone Mute
+Exec=/usr/bin/teams-rs toggle-mute
+
+[Desktop Action ToggleCamera]
+Name=Toggle Camera
+Exec=/usr/bin/teams-rs toggle-camera
+EOF
 }

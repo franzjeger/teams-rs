@@ -12,7 +12,11 @@
 
   const isTeamsHost = () => {
     const h = location.hostname || "";
-    return h.endsWith("teams.cloud.microsoft") || h.endsWith("teams.microsoft.com");
+    return (
+      h.endsWith("teams.cloud.microsoft") ||
+      h.endsWith("teams.microsoft.com") ||
+      h.endsWith("teams.live.com")
+    );
   };
 
   // Inject optional user custom CSS once DOM is ready.
@@ -43,7 +47,7 @@
 
   const findHangupButton = () =>
     document.querySelector(
-      '[data-tid="hangup-button"], [data-tid="call-hangup"], button[id="hangup-button"]'
+      '[data-tid="hangup-button"], [data-tid="call-hangup"], button[id="hangup-button"], [data-tid="leave-button"]'
     );
 
   const detectMeetingAndMute = () => {
@@ -62,9 +66,18 @@
         " " +
         (mic.getAttribute("title") || "")
       ).toLowerCase();
-      if (label.includes("unmute") || label.includes("opphev demp") || label.includes("slå på lyd")) {
+      if (
+        label.includes("unmute") ||
+        label.includes("opphev demp") ||
+        label.includes("slå på lyd") ||
+        label.includes("turn mic on")
+      ) {
         muted = true;
-      } else if (label.includes("mute") || label.includes("demp")) {
+      } else if (
+        label.includes("mute") ||
+        label.includes("demp") ||
+        label.includes("turn mic off")
+      ) {
         muted = false;
       } else if (ariaChecked !== null) {
         muted = ariaChecked === "false";

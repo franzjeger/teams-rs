@@ -1,6 +1,6 @@
 [package]
 name = "teams-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Modern pure-Rust Linux host for Microsoft Teams (teams.cloud.microsoft) using system Chromium/Chrome via CDP, Wayland, PipeWire, and XDG Portals"

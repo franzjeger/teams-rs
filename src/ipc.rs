@@ -26,6 +26,9 @@ pub enum IpcError {
 #[serde(rename_all = "kebab-case")]
 pub enum IpcRequest {
     Raise,
+    Hide,
+    ToggleVisibility,
+    Navigate { url: String },
     ToggleMute,
     ToggleCamera,
     LeaveCall,
@@ -54,12 +57,12 @@ impl Drop for IpcServer {
 }
 
 impl IpcServer {
-    pub fn bind() -> Result<Self, IpcError> {
+    pub fn bind(profile: &str) -> Result<Self, IpcError> {
         let runtime_dir = Config::runtime_dir();
         std::fs::create_dir_all(&runtime_dir)?;
         std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700))?;
 
-        let socket_path = Config::control_socket_path();
+        let socket_path = Config::control_socket_path(profile);
         if socket_path.exists() {
             let _ = std::fs::remove_file(&socket_path);
         }
@@ -116,6 +119,18 @@ async fn handle_client(
                 let _ = cmd_tx.send(TeamsCommand::BringToFront).await;
                 IpcResponse::Ack
             }
+            IpcRequest::Hide => {
+                let _ = cmd_tx.send(TeamsCommand::Hide).await;
+                IpcResponse::Ack
+            }
+            IpcRequest::ToggleVisibility => {
+                let _ = cmd_tx.send(TeamsCommand::ToggleVisibility).await;
+                IpcResponse::Ack
+            }
+            IpcRequest::Navigate { url } => {
+                let _ = cmd_tx.send(TeamsCommand::Navigate(url)).await;
+                IpcResponse::Ack
+            }
             IpcRequest::ToggleMute => {
                 let _ = cmd_tx.send(TeamsCommand::ToggleMute).await;
                 IpcResponse::Ack
@@ -152,8 +167,8 @@ async fn handle_client(
     }
 }
 
-pub async fn send_request(req: &IpcRequest) -> Result<IpcResponse, IpcError> {
-    let socket_path = Config::control_socket_path();
+pub async fn send_request(profile: &str, req: &IpcRequest) -> Result<IpcResponse, IpcError> {
+    let socket_path = Config::control_socket_path(profile);
     let stream = UnixStream::connect(&socket_path)
         .await
         .map_err(|_| IpcError::NotRunning(socket_path))?;

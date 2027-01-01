@@ -30,6 +30,7 @@ pub struct TeamsState {
     pub in_meeting: bool,
     pub muted: bool,
     pub attached_pages: usize,
+    pub minimized: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -46,17 +47,19 @@ pub enum TeamsEvent {
 #[serde(rename_all = "kebab-case")]
 pub enum TeamsCommand {
     BringToFront,
+    Hide,
+    ToggleVisibility,
     ToggleMute,
     ToggleCamera,
     LeaveCall,
     Reload,
+    Navigate(String),
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BridgePayload {
     Ready {
-        #[allow(dead_code)]
         url: String,
     },
     Unread {
@@ -76,13 +79,22 @@ enum BridgePayload {
 
 #[derive(Debug, Clone)]
 struct PageSession {
+    target_id: String,
     url: String,
     in_meeting: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PendingWindowOp {
+    Raise { session_id: String },
+    Minimize,
+    Toggle { session_id: String },
 }
 
 pub struct CdpConfig {
     pub ws_url: String,
     pub native_notifications: bool,
+    pub start_minimized: bool,
     pub custom_css: Option<String>,
 }
 
@@ -114,6 +126,8 @@ pub async fn run_cdp_loop(
 
     let mut next_id: u64 = 1;
     let mut sessions: HashMap<String, PageSession> = HashMap::new();
+    let mut pending_window_ops: HashMap<u64, PendingWindowOp> = HashMap::new();
+    let mut initial_minimize_pending = cfg.start_minimized;
 
     {
         let mut st = state.write().await;
@@ -121,7 +135,6 @@ pub async fn run_cdp_loop(
         let _ = event_tx.send(TeamsEvent::StateChanged(st.clone())).await;
     }
 
-    // Enable automatic flattened attachment to all main & popout Teams pages.
     send_cdp(
         &mut ws_tx,
         &mut next_id,
@@ -146,7 +159,7 @@ pub async fn run_cdp_loop(
     loop {
         tokio::select! {
             Some(cmd) = cmd_rx.recv() => {
-                handle_command(&mut ws_tx, &mut next_id, &sessions, cmd).await?;
+                handle_command(&mut ws_tx, &mut next_id, &sessions, &mut pending_window_ops, cmd).await?;
             }
             incoming = ws_rx.next() => {
                 let Some(frame) = incoming else {
@@ -161,6 +174,8 @@ pub async fn run_cdp_loop(
                                 &mut next_id,
                                 &bridge_script,
                                 &mut sessions,
+                                &mut pending_window_ops,
+                                &mut initial_minimize_pending,
                                 &state,
                                 &event_tx,
                                 &msg,
@@ -201,7 +216,7 @@ async fn send_cdp<S>(
     session_id: Option<&str>,
     method: &str,
     params: Value,
-) -> Result<(), CdpError>
+) -> Result<u64, CdpError>
 where
     S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
@@ -220,30 +235,110 @@ where
     ws_tx
         .send(Message::Text(payload.to_string().into()))
         .await?;
-    Ok(())
+    Ok(id)
 }
 
 async fn handle_command<S>(
     ws_tx: &mut S,
     next_id: &mut u64,
     sessions: &HashMap<String, PageSession>,
+    pending_window_ops: &mut HashMap<u64, PendingWindowOp>,
     cmd: TeamsCommand,
 ) -> Result<(), CdpError>
 where
     S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
-    let target_sid = select_target_session(sessions, &cmd);
-    let Some(sid) = target_sid else {
+    let Some(sid) = select_target_session(sessions, &cmd) else {
         debug!(?cmd, "no attached Teams page session available for command");
         return Ok(());
     };
+    let target_id = sessions
+        .get(sid)
+        .map(|s| s.target_id.as_str())
+        .unwrap_or("");
 
     match cmd {
         TeamsCommand::BringToFront => {
-            send_cdp(ws_tx, next_id, Some(sid), "Page.bringToFront", json!({})).await?;
+            if !target_id.is_empty() {
+                let req_id = send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": target_id }),
+                )
+                .await?;
+                pending_window_ops.insert(
+                    req_id,
+                    PendingWindowOp::Raise {
+                        session_id: sid.to_owned(),
+                    },
+                );
+            } else {
+                send_cdp(ws_tx, next_id, Some(sid), "Page.bringToFront", json!({})).await?;
+            }
+        }
+        TeamsCommand::Hide => {
+            if !target_id.is_empty() {
+                let req_id = send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": target_id }),
+                )
+                .await?;
+                pending_window_ops.insert(req_id, PendingWindowOp::Minimize);
+            }
+        }
+        TeamsCommand::ToggleVisibility => {
+            if !target_id.is_empty() {
+                let req_id = send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": target_id }),
+                )
+                .await?;
+                pending_window_ops.insert(
+                    req_id,
+                    PendingWindowOp::Toggle {
+                        session_id: sid.to_owned(),
+                    },
+                );
+            }
         }
         TeamsCommand::Reload => {
             send_cdp(ws_tx, next_id, Some(sid), "Page.reload", json!({})).await?;
+        }
+        TeamsCommand::Navigate(url) => {
+            send_cdp(
+                ws_tx,
+                next_id,
+                Some(sid),
+                "Page.navigate",
+                json!({ "url": url }),
+            )
+            .await?;
+            if !target_id.is_empty() {
+                let req_id = send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": target_id }),
+                )
+                .await?;
+                pending_window_ops.insert(
+                    req_id,
+                    PendingWindowOp::Raise {
+                        session_id: sid.to_owned(),
+                    },
+                );
+            } else {
+                send_cdp(ws_tx, next_id, Some(sid), "Page.bringToFront", json!({})).await?;
+            }
         }
         TeamsCommand::ToggleMute => {
             eval_action(ws_tx, next_id, sid, "toggle-mute").await?;
@@ -278,7 +373,8 @@ where
             "userGesture": true
         }),
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 fn select_target_session<'a>(
@@ -295,18 +391,23 @@ fn select_target_session<'a>(
         }
     }
     if let Some((sid, _)) = sessions.iter().find(|(_, s)| {
-        s.url.contains("teams.cloud.microsoft") || s.url.contains("teams.microsoft.com")
+        s.url.contains("teams.cloud.microsoft")
+            || s.url.contains("teams.microsoft.com")
+            || s.url.contains("teams.live.com")
     }) {
         return Some(sid.as_str());
     }
     sessions.keys().next().map(String::as_str)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_cdp_message<S>(
     ws_tx: &mut S,
     next_id: &mut u64,
     bridge_script: &str,
     sessions: &mut HashMap<String, PageSession>,
+    pending_window_ops: &mut HashMap<u64, PendingWindowOp>,
+    initial_minimize_pending: &mut bool,
     state: &Arc<RwLock<TeamsState>>,
     event_tx: &mpsc::Sender<TeamsEvent>,
     msg: &Value,
@@ -314,6 +415,14 @@ async fn handle_cdp_message<S>(
 where
     S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
 {
+    // Handle RPC replies for Browser.getWindowForTarget.
+    if let Some(reply_id) = msg.get("id").and_then(Value::as_u64) {
+        if let Some(op) = pending_window_ops.remove(&reply_id) {
+            handle_window_bounds_reply(ws_tx, next_id, state, event_tx, op, msg).await?;
+        }
+        return Ok(());
+    }
+
     let Some(method) = msg.get("method").and_then(Value::as_str) else {
         return Ok(());
     };
@@ -331,22 +440,41 @@ where
             let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
                 return Ok(());
             };
+            let target_id = params
+                .pointer("/targetInfo/targetId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let url = params
                 .pointer("/targetInfo/url")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            debug!(session_id = sid, %url, "attached to page target");
+            debug!(session_id = sid, %target_id, %url, "attached to page target");
 
             sessions.insert(
                 sid.to_owned(),
                 PageSession {
+                    target_id: target_id.clone(),
                     url,
                     in_meeting: false,
                 },
             );
             install_bridge_on_session(ws_tx, next_id, sid, bridge_script).await?;
             sync_attached_count(sessions, state, event_tx).await;
+
+            if *initial_minimize_pending && !target_id.is_empty() {
+                *initial_minimize_pending = false;
+                let req_id = send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": target_id }),
+                )
+                .await?;
+                pending_window_ops.insert(req_id, PendingWindowOp::Minimize);
+            }
         }
         "Target.detachedFromTarget" => {
             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
@@ -377,6 +505,121 @@ where
             handle_bridge_payload(raw, sid, sessions, state, event_tx).await;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+async fn handle_window_bounds_reply<S>(
+    ws_tx: &mut S,
+    next_id: &mut u64,
+    state: &Arc<RwLock<TeamsState>>,
+    event_tx: &mpsc::Sender<TeamsEvent>,
+    op: PendingWindowOp,
+    msg: &Value,
+) -> Result<(), CdpError>
+where
+    S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let Some(window_id) = msg.pointer("/result/windowId").and_then(Value::as_i64) else {
+        if let PendingWindowOp::Raise { session_id } | PendingWindowOp::Toggle { session_id } = op {
+            send_cdp(
+                ws_tx,
+                next_id,
+                Some(&session_id),
+                "Page.bringToFront",
+                json!({}),
+            )
+            .await?;
+        }
+        return Ok(());
+    };
+    let current_state = msg
+        .pointer("/result/bounds/windowState")
+        .and_then(Value::as_str)
+        .unwrap_or("normal");
+
+    let target_minimized = match op {
+        PendingWindowOp::Minimize => {
+            send_cdp(
+                ws_tx,
+                next_id,
+                None,
+                "Browser.setWindowBounds",
+                json!({
+                    "windowId": window_id,
+                    "bounds": { "windowState": "minimized" }
+                }),
+            )
+            .await?;
+            true
+        }
+        PendingWindowOp::Raise { session_id } => {
+            if current_state == "minimized" {
+                send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.setWindowBounds",
+                    json!({
+                        "windowId": window_id,
+                        "bounds": { "windowState": "normal" }
+                    }),
+                )
+                .await?;
+            }
+            send_cdp(
+                ws_tx,
+                next_id,
+                Some(&session_id),
+                "Page.bringToFront",
+                json!({}),
+            )
+            .await?;
+            false
+        }
+        PendingWindowOp::Toggle { session_id } => {
+            if current_state == "minimized" {
+                send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.setWindowBounds",
+                    json!({
+                        "windowId": window_id,
+                        "bounds": { "windowState": "normal" }
+                    }),
+                )
+                .await?;
+                send_cdp(
+                    ws_tx,
+                    next_id,
+                    Some(&session_id),
+                    "Page.bringToFront",
+                    json!({}),
+                )
+                .await?;
+                false
+            } else {
+                send_cdp(
+                    ws_tx,
+                    next_id,
+                    None,
+                    "Browser.setWindowBounds",
+                    json!({
+                        "windowId": window_id,
+                        "bounds": { "windowState": "minimized" }
+                    }),
+                )
+                .await?;
+                true
+            }
+        }
+    };
+
+    let mut st = state.write().await;
+    if st.minimized != target_minimized {
+        st.minimized = target_minimized;
+        let _ = event_tx.send(TeamsEvent::StateChanged(st.clone())).await;
     }
     Ok(())
 }
@@ -511,6 +754,7 @@ mod tests {
         sessions.insert(
             "main".to_owned(),
             PageSession {
+                target_id: "t1".to_owned(),
                 url: "https://teams.cloud.microsoft/v2/".to_owned(),
                 in_meeting: false,
             },
@@ -518,6 +762,7 @@ mod tests {
         sessions.insert(
             "popout".to_owned(),
             PageSession {
+                target_id: "t2".to_owned(),
                 url: "https://teams.cloud.microsoft/v2/meeting".to_owned(),
                 in_meeting: true,
             },
